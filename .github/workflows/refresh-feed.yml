@@ -1,0 +1,75 @@
+name: Refresh AXIO Select XML
+
+on:
+  push:
+    paths:
+      - .github/workflows/refresh-feed.yml
+  schedule:
+    - cron: '17 2,14 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: refresh-public-feed
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Fetch and validate the public XML
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from urllib.request import Request, urlopen
+          import xml.etree.ElementTree as ET
+
+          source = "https://axio.ee/feeds/en.xml"
+          output = Path("pigiausiakaina-axio-select.xml")
+          request = Request(source, headers={
+              "User-Agent": "AXIO-Public-Feed-Sync/1.0",
+              "Accept": "application/xml, text/xml",
+          })
+          max_bytes = 16 * 1024 * 1024
+          with urlopen(request, timeout=30) as response:
+              if response.geturl() != source or response.headers.get_content_type() not in ("application/xml", "text/xml"):
+                  raise RuntimeError("Unexpected response from the catalogue")
+              data = response.read(max_bytes + 1)
+          if len(data) > max_bytes:
+              raise RuntimeError("Catalogue XML exceeds the download limit")
+
+          namespace = "{http://base.google.com/ns/1.0}"
+          root = ET.fromstring(data)
+          items = root.findall("./channel/item")
+          identifiers = set()
+          for item in items:
+              identifier = item.findtext(namespace + "id")
+              link = urlsplit(item.findtext(namespace + "link", ""))
+              if not identifier or identifier in identifiers:
+                  raise RuntimeError("Missing or repeated product identifier")
+              if link.scheme != "https" or link.netloc != "axio.ee" or not link.path.startswith("/catalog/item/"):
+                  raise RuntimeError("Unexpected product link")
+              if not all(item.findtext(namespace + field) for field in ("title", "price", "availability", "image_link")):
+                  raise RuntimeError("Missing catalogue field")
+              identifiers.add(identifier)
+          if root.tag != "rss" or not items:
+              raise RuntimeError("The catalogue XML is empty or invalid")
+          if output.read_bytes() != data:
+              output.write_bytes(data)
+          print(f"Validated {len(items)} public offers")
+          PY
+      - name: Publish changes to the public XML
+        run: |
+          if git diff --quiet -- pigiausiakaina-axio-select.xml; then
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- pigiausiakaina-axio-select.xml
+          git commit -m "Refresh public AXIO Select feed"
+          git push
